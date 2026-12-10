@@ -270,9 +270,96 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
 
 // ---- 待实现 ----
 
+/// 64×64 位矩阵原地转置（分治交换：第 j 阶段把 A[k] 的高 j 位块与
+/// A[k+j] 的低 j 位块互换）。转置后第 b 行的第 i 位等于转置前第 i 行的第 b 位。
+fn transpose64(a: &mut [u64; 64]) {
+    const STAGES: [(usize, u64); 6] = [
+        (32, 0x0000_0000_FFFF_FFFF),
+        (16, 0x0000_FFFF_0000_FFFF),
+        (8, 0x00FF_00FF_00FF_00FF),
+        (4, 0x0F0F_0F0F_0F0F_0F0F),
+        (2, 0x3333_3333_3333_3333),
+        (1, 0x5555_5555_5555_5555),
+    ];
+    for &(j, m) in &STAGES {
+        let mut k = 0usize;
+        while k < 64 {
+            for i in k..k + j {
+                let t = ((a[i] >> j) ^ a[i + j]) & m;
+                a[i] ^= t << j;
+                a[i + j] ^= t;
+            }
+            k += 2 * j;
+        }
+    }
+}
+
 /// 返回字数、全 1 掩码、有 1 掩码、逐位置位总数、逐位计数异或、计数最大的位号、
 /// 零计数位数、尺度乘整数加权和与尾部多余字节数；错误码见 Code。
 /// 字数为 0 时掩码与各项计数都为 0、零计数位数为 64。
 pub fn scan(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    let (count, scale, need) = header(data)?;
+    let body = &data[24..24 + need];
+    let skipped = (data.len() - 24 - need) as u64;
+
+    // 全部状态驻留栈上：单次调用堆分配 0 次。
+    let mut counts = [0u64; 64];
+    let mut and_mask = u64::MAX;
+    let mut or_mask = 0u64;
+    let mut ones_total = 0u64;
+
+    // 主循环：每次装 64 个字，转置后第 b 行的 popcount 即该位上的置位字数。
+    let mut block = [0u64; 64];
+    let mut chunks = body.chunks_exact(512);
+    for chunk in &mut chunks {
+        let chunk: &[u8; 512] = chunk.try_into().unwrap();
+        for j in 0..64 {
+            let w = u64::from_le_bytes(chunk[j * 8..j * 8 + 8].try_into().unwrap());
+            and_mask &= w;
+            or_mask |= w;
+            block[j] = w;
+        }
+        transpose64(&mut block);
+        for b in 0..64 {
+            let c = block[b].count_ones() as u64;
+            counts[b] += c;
+            ones_total += c;
+        }
+    }
+    // 尾部不足 64 个字：逐字按置位展开累加。
+    for w8 in chunks.remainder().chunks_exact(8) {
+        let mut w = u64::from_le_bytes(w8.try_into().unwrap());
+        and_mask &= w;
+        or_mask |= w;
+        ones_total += w.count_ones() as u64;
+        while w != 0 {
+            counts[w.trailing_zeros() as usize] += 1;
+            w &= w - 1;
+        }
+    }
+    if count == 0 {
+        and_mask = 0;
+    }
+
+    let mut rep = empty_report(skipped);
+    rep.words = count as u64;
+    rep.and_mask = and_mask;
+    rep.or_mask = or_mask;
+    rep.ones_total = ones_total;
+    let mut best = 0u64;
+    let mut weighted: u128 = 0;
+    for b in 0..64usize {
+        let c = counts[b];
+        rep.digest ^= c;
+        if c == 0 {
+            rep.zero_bits += 1;
+        }
+        if c > best {
+            best = c;
+            rep.max_bit = b as u64;
+        }
+        weighted += (c as u128) << b;
+    }
+    rep.weighted = (weighted as f64) * scale;
+    Ok(rep)
 }
